@@ -123,7 +123,7 @@
     <footer class="footer">
       <span id="footerStatus">就绪</span>
       <span class="footer-disclaimer">仅供个人学习研究使用，请遵守目标平台协议。开发者不承担任何使用风险。</span>
-      <span class="footer-version">v1.8.0 &middot; <span id="btnAbout" class="about-link">关于</span></span>
+      <span class="footer-version">v1.9.0 &middot; <span id="btnAbout" class="about-link">关于</span></span>
     </footer>
   </main>
 
@@ -136,9 +136,10 @@
       </div>
       <div class="about-dialog-body">
         <h4>版本</h4>
-        <p>OverWall v1.8.0 — 你有张良计，我有过墙梯</p>
+        <p>v1.9.0</p>
         <h4>功能说明</h4>
         <p>OverWall 是一款学习平台辅助工具，用于自动化完成图文学习、视频学习和每日练习等任务。</p>
+        <p>v1.9.0 更新：现在能更快的刷课了，并修复了一些bug。</p>
         <p>v1.8.0 适配：学习中心改版（新页面/新卡片分页）、每日练习「下一题」和简答题、登录按钮改版。</p>
         <p>v1.7.1 修复：平台打乱选项顺序后不再答错（题库锚定选项内容而非序号），AI token 预算提高。</p>
         <p>v1.7.0 更新：AI 支持多服务商（OpenAI 兼容协议）+ 模型列表自动检测，设置页可自选模型。</p>
@@ -156,7 +157,12 @@
   <div id="settingsOverlay" class="settings-overlay hidden">
     <div class="settings-overlay-header">
       <span>&#9881; 设置</span>
-      <button id="closeSettings" class="icon-btn" title="关闭">&times;</button>
+      <div class="settings-header-actions">
+        <span id="settingsDirtyHint" class="settings-dirty hidden">有未保存的修改</span>
+        <button id="resetSettingsBtn" class="btn btn-ghost btn-sm">恢复默认</button>
+        <button id="saveSettingsBtn" class="btn btn-primary btn-sm">保存设置</button>
+        <button id="closeSettings" class="icon-btn" title="关闭">&times;</button>
+      </div>
     </div>
     <div class="settings-overlay-body">
       <div class="settings-grid">
@@ -173,11 +179,31 @@
             <label>服务商 <select id="cfgProvider"></select></label>
             <label>API Key <input id="cfgApiKey" type="password" placeholder="sk-..." /></label>
             <label>API 地址 <input id="cfgApiBase" type="text" placeholder="https://api.deepseek.com" /></label>
-            <label>模型 <input id="cfgModel" type="text" list="cfgModelList" placeholder="deepseek-v4-flash" />
-              <datalist id="cfgModelList"></datalist></label>
+            <label>模型 <input id="cfgModel" type="text" placeholder="deepseek-v4-flash" /></label>
             <div class="model-detect-row">
               <button id="btnDetectModels" class="btn btn-ghost btn-sm" type="button">检测模型</button>
               <span id="modelDetectMsg" class="setting-hint"></span>
+            </div>
+            <div id="modelDetectList" class="model-options"></div>
+          </div>
+          <div class="setting-card">
+            <h3 class="setting-card-title">AI API 用量参考</h3>
+            <div class="token-info">
+              <h4>Token 用量估算</h4>
+              <table class="token-table">
+                <tr><th>题型</th><th>预估/题</th><th>max_tokens</th></tr>
+                <tr><td>单选/判断</td><td>~100-150</td><td>100</td></tr>
+                <tr><td>多选</td><td>~300-900</td><td>800</td></tr>
+                <tr><td>填空题</td><td>~300-900</td><td>800</td></tr>
+                <tr><td>简答题</td><td>~500-1600</td><td>1500</td></tr>
+              </table>
+              <h4>DeepSeek 定价 (每百万 Token，人民币)</h4>
+              <table class="token-table">
+                <tr><th>模型</th><th>输入 ¥</th><th>输出 ¥</th><th>缓存 ¥</th></tr>
+                <tr><td>deepseek-v4-flash</td><td>1</td><td>2</td><td>0.02</td></tr>
+                <tr><td>deepseek-v4-pro</td><td>3</td><td>6</td><td>0.025</td></tr>
+              </table>
+              <p class="setting-hint">一场考试(38题)约 &yen;0.05-0.25（DeepSeek 参考价，其他服务商以各自官网为准）。<br>2026-07-24 起 deepseek-chat / deepseek-reasoner 已停用，请改用 V4 系列。<br>以 <a href="https://api-docs.deepseek.com/zh-cn/quick_start/pricing" target="_blank">官网</a> 为准。</p>
             </div>
           </div>
         </div>
@@ -187,11 +213,26 @@
             <h3 class="setting-card-title">刷分策略</h3>
             <label>每周目标积分 <input id="cfgTarget" type="number" min="1" max="100" value="30" /></label>
             <label class="checkbox-label"><input id="cfgHeadless" type="checkbox" /> 无头模式</label>
-            <p class="setting-hint">策略优先级（拖拽排序）:</p>
-            <div id="strategyOrder" class="strategy-order">
-              <div class="strategy-item" draggable="true" data-type="article">图文学习（阅读计时）</div>
-              <div class="strategy-item" draggable="true" data-type="video">视频学习（播放计时）</div>
-              <div class="strategy-item" draggable="true" data-type="exercise">每日练习（答题，日限3分）</div>
+            <div class="setting-group">
+              <p class="setting-subtitle">加速刷课</p>
+              <label class="checkbox-label"><input id="cfgFastCourse" type="checkbox" checked /> 课程时钟跳跃（课程详情页瞬间完成）</label>
+              <label class="checkbox-label"><input id="cfgFastRecommend" type="checkbox" checked /> 推荐倒计时压缩（推荐页图文）</label>
+              <label>推荐页加速间隔 (ms) <input id="cfgFastTimerMs" type="number" min="5" max="500" value="20" /></label>
+              <p class="setting-hint" id="fastSpeedHint">当前约 50 倍速（1000 &divide; 间隔，可调 2-200 倍）；时钟跳跃只改页面内时间，不影响电脑系统时间。</p>
+              <p class="setting-hint">加速开关修改后需重新登录生效。</p>
+            </div>
+            <div class="setting-group">
+              <p class="setting-subtitle">并发刷课</p>
+              <label>同时刷课页面数（上限 5，1 = 关闭并发） <input id="cfgStudyConcurrency" type="number" min="1" max="5" value="2" /></label>
+              <p class="setting-hint">页面越多越占内存和 CPU（每个页面多一份浏览器内存），建议 2-3。</p>
+            </div>
+            <div class="setting-group">
+              <p class="setting-subtitle">策略优先级（拖拽排序）</p>
+              <div id="strategyOrder" class="strategy-order">
+                <div class="strategy-item" draggable="true" data-type="article">图文学习（阅读计时）</div>
+                <div class="strategy-item" draggable="true" data-type="video">视频学习（播放计时）</div>
+                <div class="strategy-item" draggable="true" data-type="exercise">每日练习（答题，日限3分）</div>
+              </div>
             </div>
           </div>
           <div class="setting-card">
@@ -210,32 +251,7 @@
             </div>
           </div>
         </div>
-        <!-- 全宽：Token 信息 -->
-        <div class="setting-card setting-card-full">
-          <h3 class="setting-card-title">AI API 用量参考</h3>
-          <div class="token-info">
-            <h4>Token 用量估算</h4>
-            <table class="token-table">
-              <tr><th>题型</th><th>预估/题</th><th>max_tokens</th></tr>
-              <tr><td>单选/判断</td><td>~100-150</td><td>100</td></tr>
-              <tr><td>多选</td><td>~300-900</td><td>800</td></tr>
-              <tr><td>填空题</td><td>~300-900</td><td>800</td></tr>
-              <tr><td>简答题</td><td>~500-1600</td><td>1500</td></tr>
-            </table>
-            <h4>DeepSeek 定价 (每百万 Token，人民币)</h4>
-            <table class="token-table">
-              <tr><th>模型</th><th>输入 ¥</th><th>输出 ¥</th><th>缓存 ¥</th></tr>
-              <tr><td>deepseek-v4-flash</td><td>1</td><td>2</td><td>0.02</td></tr>
-              <tr><td>deepseek-v4-pro</td><td>3</td><td>6</td><td>0.025</td></tr>
-            </table>
-            <p class="setting-hint">一场考试(38题)约 &yen;0.05-0.25（DeepSeek 参考价，其他服务商以各自官网为准）。<br>2026-07-24 起 deepseek-chat / deepseek-reasoner 已停用，请改用 V4 系列。<br>以 <a href="https://api-docs.deepseek.com/zh-cn/quick_start/pricing" target="_blank">官网</a> 为准。</p>
-          </div>
-        </div>
       </div>
-    </div>
-    <div class="settings-actions">
-      <button id="saveSettingsBtn" class="btn btn-primary">保存设置</button>
-      <button id="resetSettingsBtn" class="btn btn-ghost">恢复默认</button>
     </div>
   </div>
 

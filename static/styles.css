@@ -159,10 +159,11 @@ body { display: flex; justify-content: center; align-items: flex-start; min-heig
 /* ===== 设置覆盖层 ===== */
 .settings-overlay { position: fixed; inset: 0; z-index: 100; background: var(--bg); overflow-y: auto; display: flex; flex-direction: column; }
 .settings-overlay-header { display: flex; justify-content: space-between; align-items: center; padding: 10px 24px; border-bottom: 1px solid var(--border); font-size: 16px; font-weight: 600; position: sticky; top: 0; background: var(--surface); z-index: 1; }
+.settings-header-actions { display: flex; align-items: center; gap: 8px; }
+.settings-dirty { font-size: 12px; font-weight: 500; color: var(--orange); }
 .settings-overlay-body { flex: 1; padding: 16px; overflow-y: auto; }
 .settings-grid { display: grid; grid-template-columns: 1fr 380px; gap: 12px; max-width: 100%; }
 .settings-grid-left, .settings-grid-right { display: flex; flex-direction: column; gap: 12px; }
-.setting-card-full { grid-column: 1 / -1; }
 .setting-card { border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; background: var(--surface); box-shadow: 0 1px 3px var(--shadow); }
 .setting-card-title { margin: 0 0 10px; font-size: 13px; font-weight: 600; color: var(--text); }
 .setting-card label { display: block; margin-bottom: 8px; font-size: 12px; color: var(--muted); }
@@ -170,9 +171,15 @@ body { display: flex; justify-content: center; align-items: flex-start; min-heig
 .setting-card input:focus, .setting-card select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .checkbox-label { display: flex !important; align-items: center; gap: 8px; cursor: pointer; }
 .checkbox-label input[type="checkbox"] { width: 16px; height: 16px; margin: 0; }
-.setting-hint { font-size: 11px; color: var(--muted); margin: 4px 0 0; }
+.setting-hint { font-size: 11px; color: var(--muted); margin: 4px 0 0; line-height: 1.6; }
+.setting-group { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
+.setting-group:first-of-type { margin-top: 0; padding-top: 0; border-top: none; }
+.setting-subtitle { margin: 0 0 8px; font-size: 12px; font-weight: 600; color: var(--text); }
 .model-detect-row { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
 .model-detect-row .setting-hint { margin: 0; }
+.model-options { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.model-options:empty { display: none; }
+.model-chip { font-family: var(--font-mono); }
 .strategy-order { display: flex; flex-direction: column; gap: 4px; }
 .strategy-item { padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 12px; background: var(--surface); cursor: grab; user-select: none; }
 .theme-presets { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
@@ -181,7 +188,6 @@ body { display: flex; justify-content: center; align-items: flex-start; min-heig
 .color-pickers { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .color-pickers label { display: flex; align-items: center; gap: 6px; font-size: 11px; }
 .color-pickers input[type="color"] { width: 28px; height: 28px; border: 1px solid var(--border); border-radius: 6px; cursor: pointer; padding: 0; background: none; }
-.settings-actions { display: flex; gap: 8px; justify-content: flex-end; padding: 10px 24px; background: var(--surface); border-top: 1px solid var(--border); position: sticky; bottom: 0; z-index: 1; }
 
 /* ===== 关于弹窗 ===== */
 .about-overlay { position: fixed; inset: 0; z-index: 200; background: rgba(0,0,0,0.4); display: flex; align-items: center; justify-content: center; }

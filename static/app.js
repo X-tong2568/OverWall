@@ -148,16 +148,57 @@
   }
 
   // ===== 设置覆盖层 =====
+  var settingsBaseline = null;
+
+  // 当前设置表单快照（用于判断是否有未保存的修改）
+  function getSettingsSnapshot() {
+    return JSON.stringify({
+      base_url:$("#cfgBaseUrl").value, username:$("#cfgUsername").value, password:$("#cfgPassword").value,
+      ai_provider:$("#cfgProvider").value, ai_key:$("#cfgApiKey").value, ai_base_url:$("#cfgApiBase").value,
+      ai_model:$("#cfgModel").value, weekly_target:$("#cfgTarget").value,
+      headless:$("#cfgHeadless").checked,
+      fast_study_course:$("#cfgFastCourse").checked, fast_study_recommend:$("#cfgFastRecommend").checked,
+      fast_timer_ms:$("#cfgFastTimerMs").value, study_concurrency:$("#cfgStudyConcurrency").value,
+      strategy_order:getStrategyOrder(),
+      theme:[$("#colorAccent").value,$("#colorBg").value,$("#colorText").value,$("#colorSurface").value]
+    });
+  }
+  function isSettingsDirty() {
+    return settingsBaseline !== null && getSettingsSnapshot() !== settingsBaseline;
+  }
+  function updateDirtyState() {
+    var hint=$("#settingsDirtyHint"); if(!hint)return;
+    hint.classList.toggle("hidden", !isSettingsDirty());
+  }
+
   $("#btnSettings").addEventListener("click", function(){$("#settingsOverlay").classList.remove("hidden");loadSettings();});
-  $("#closeSettings").addEventListener("click", function(){$("#settingsOverlay").classList.add("hidden");});
-  $("#saveSettingsBtn").addEventListener("click", function(){saveSettings();$("#settingsOverlay").classList.add("hidden");});
+  $("#closeSettings").addEventListener("click", function(){
+    if (isSettingsDirty() && !confirm("有未保存的修改，确定放弃修改并关闭？")) return;
+    $("#settingsOverlay").classList.add("hidden");
+  });
+  $("#saveSettingsBtn").addEventListener("click", function(){
+    saveSettings();
+    settingsBaseline = getSettingsSnapshot();
+    updateDirtyState();
+    $("#settingsOverlay").classList.add("hidden");
+  });
+  $("#settingsOverlay").addEventListener("input", updateDirtyState);
+  $("#settingsOverlay").addEventListener("change", updateDirtyState);
   $("#btnAbout").addEventListener("click", function(e){e.stopPropagation();$("#aboutOverlay").classList.remove("hidden");});
   $("#closeAbout").addEventListener("click", function(){$("#aboutOverlay").classList.add("hidden");});
   $("#aboutOverlay").addEventListener("click", function(e){if(e.target===this)$("#aboutOverlay").classList.add("hidden");});
   $("#resetSettingsBtn").addEventListener("click", function(){
     if (!confirm("确定恢复默认？")) return;
-    fetch("/api/config",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy_order:["article","video","exercise"],weekly_target:30,headless:false,theme:themePresets.porcelain})}).then(function(){loadSettings();applyTheme(themePresets.porcelain);});
+    fetch("/api/config",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy_order:["article","video","exercise"],weekly_target:30,headless:false,fast_study_course:true,fast_study_recommend:true,fast_timer_ms:20,study_concurrency:2,theme:themePresets.porcelain})}).then(function(){loadSettings();applyTheme(themePresets.porcelain);});
   });
+
+  // 推荐页倒计时加速倍速提示（倍率 = 1000 ÷ 间隔毫秒）
+  function updateFastSpeedHint() {
+    var h=$("#fastSpeedHint"); if(!h)return;
+    var ms=Math.min(500,Math.max(5,parseInt($("#cfgFastTimerMs").value)||20));
+    h.textContent="当前约 "+Math.round(1000/ms)+" 倍速（1000 ÷ 间隔，可调 2-200 倍）；时钟跳跃只改页面内时间，不影响电脑系统时间。";
+  }
+  $("#cfgFastTimerMs").addEventListener("input", updateFastSpeedHint);
 
   // AI 服务商预设表缓存（首次从 /api/config 拉取）
   var PROVIDERS = null;
@@ -179,6 +220,8 @@
           var p=PROVIDERS[this.value];if(!p)return;
           $("#cfgApiBase").value=p.base_url||"";
           $("#cfgModel").placeholder=p.model_hint||"";
+          $("#modelDetectList").innerHTML="";
+          $("#modelDetectMsg").textContent="";
         });
       }
       $("#cfgBaseUrl").value=c.base_url||"";$("#cfgUsername").value=c.username||"";$("#cfgPassword").value=c.password||"";
@@ -188,8 +231,14 @@
       $("#cfgApiBase").value=c.ai_base_url||c.deepseek_base_url||"https://api.deepseek.com";
       $("#cfgModel").value=c.ai_model||c.deepseek_model||"";
       $("#cfgModel").placeholder=((PROVIDERS&&PROVIDERS[prov])?PROVIDERS[prov].model_hint:"")||"";
+      syncModelChipActive();
       $("#cfgTarget").value=c.weekly_target||30;
       $("#cfgHeadless").checked=c.headless||false;
+      $("#cfgFastCourse").checked=c.fast_study_course!==false;
+      $("#cfgFastRecommend").checked=c.fast_study_recommend!==false;
+      $("#cfgFastTimerMs").value=c.fast_timer_ms||20;
+      $("#cfgStudyConcurrency").value=c.study_concurrency||2;
+      updateFastSpeedHint();
       // 按配置的策略顺序重排 UI
       var order=c.strategy_order||["article","video","exercise"];
       var ct=$("#strategyOrder");if(ct){
@@ -198,6 +247,8 @@
       }
       var t=c.theme||{};if(t.accent)$("#colorAccent").value=t.accent;if(t.bg)$("#colorBg").value=t.bg;
       if(t.text)$("#colorText").value=t.text;if(t.surface)$("#colorSurface").value=t.surface;applyTheme(t);
+      settingsBaseline = getSettingsSnapshot();
+      updateDirtyState();
     });
   }
 
@@ -208,12 +259,39 @@
       ai_provider:prov,ai_key:$("#cfgApiKey").value.trim(),
       ai_base_url:$("#cfgApiBase").value.trim()||((PROVIDERS&&PROVIDERS[prov])?PROVIDERS[prov].base_url:""),
       ai_model:$("#cfgModel").value.trim(),weekly_target:parseInt($("#cfgTarget").value)||30,
-      headless:$("#cfgHeadless").checked,strategy_order:getStrategyOrder(),
+      headless:$("#cfgHeadless").checked,
+      fast_study_course:$("#cfgFastCourse").checked,
+      fast_study_recommend:$("#cfgFastRecommend").checked,
+      fast_timer_ms:Math.min(500,Math.max(5,parseInt($("#cfgFastTimerMs").value)||20)),
+      study_concurrency:Math.min(5,Math.max(1,parseInt($("#cfgStudyConcurrency").value)||2)),
+      strategy_order:getStrategyOrder(),
       theme:{accent:$("#colorAccent").value,bg:$("#colorBg").value,text:$("#colorText").value,surface:$("#colorSurface").value}
     })}).then(function(){applyTheme({accent:$("#colorAccent").value,bg:$("#colorBg").value,text:$("#colorText").value,surface:$("#colorSurface").value});});
   }
 
   // ===== AI 模型自动检测 =====
+  // 检测到的模型渲染成可点击标签（不依赖 datalist 的输入过滤，避免输入框有文字时只显示一个）
+  function syncModelChipActive() {
+    var v=($("#cfgModel").value||"").trim();
+    $$("#modelDetectList .model-chip").forEach(function(b){b.classList.toggle("active", b.dataset.model===v);});
+  }
+  function renderModelOptions(models) {
+    var box=$("#modelDetectList"); if(!box)return;
+    box.innerHTML="";
+    models.forEach(function(m){
+      var btn=document.createElement("button");
+      btn.type="button"; btn.className="theme-chip model-chip"; btn.textContent=m; btn.dataset.model=m;
+      btn.addEventListener("click", function(){
+        $("#cfgModel").value=m;
+        syncModelChipActive();
+        updateDirtyState();
+      });
+      box.appendChild(btn);
+    });
+    syncModelChipActive();
+  }
+  $("#cfgModel").addEventListener("input", syncModelChipActive);
+
   $("#btnDetectModels").addEventListener("click", function(){
     var prov=PROVIDERS&&PROVIDERS[$("#cfgProvider").value];
     var base=$("#cfgApiBase").value.trim()||(prov?prov.base_url:"");
@@ -225,14 +303,11 @@
       .then(function(resp){
         btn.disabled=false;btn.textContent="检测模型";
         if(resp.code===200&&resp.data&&resp.data.models&&resp.data.models.length){
-          var dl=$("#cfgModelList");
-          dl.innerHTML="";
-          resp.data.models.forEach(function(m){
-            var op=document.createElement("option");
-            op.value=m;dl.appendChild(op);
-          });
-          msg.textContent="检测到 "+resp.data.models.length+" 个模型";
+          renderModelOptions(resp.data.models);
+          msg.textContent="检测到 "+resp.data.models.length+" 个模型，点击下方选择";
           if(!$("#cfgModel").value)$("#cfgModel").value=resp.data.models[0];
+          syncModelChipActive();
+          updateDirtyState();
         }else{
           msg.textContent=resp.msg||"检测失败";
         }
@@ -247,7 +322,7 @@
   function initDrag(){
     var ct=$("#strategyOrder");if(!ct)return;var dr=null;
     ct.addEventListener("dragstart",function(e){dr=e.target.closest(".strategy-item");if(dr)dr.style.opacity="0.5";});
-    ct.addEventListener("dragend",function(){if(dr)dr.style.opacity="1";dr=null;});
+    ct.addEventListener("dragend",function(){if(dr)dr.style.opacity="1";dr=null;updateDirtyState();});
     ct.addEventListener("dragover",function(e){e.preventDefault();var it=e.target.closest(".strategy-item");if(!it||it===dr)return;ct.insertBefore(dr,e.clientY<it.getBoundingClientRect().top+it.offsetHeight/2?it:it.nextSibling);});
   }
   function getStrategyOrder(){return Array.from($$("#strategyOrder .strategy-item")).map(function(el){return el.dataset.type;});}
@@ -260,7 +335,7 @@
     ocean:{accent:"#0ea5e9",bg:"#f0f9ff",text:"#0c4a6e",surface:"#ffffff",border:"#bae6fd"},
     forest:{accent:"#059669",bg:"#f0fdf4",text:"#14532d",surface:"#ffffff",border:"#bbf7d0"}
   };
-  $$(".theme-chip").forEach(function(ch){ch.addEventListener("click",function(){var t=themePresets[this.dataset.theme];if(!t)return;$$(".theme-chip").forEach(function(c){c.classList.remove("active");});this.classList.add("active");$("#colorAccent").value=t.accent;$("#colorBg").value=t.bg;$("#colorText").value=t.text;$("#colorSurface").value=t.surface;applyTheme(t);});});
+  $$(".theme-chip").forEach(function(ch){ch.addEventListener("click",function(){var t=themePresets[this.dataset.theme];if(!t)return;$$(".theme-chip").forEach(function(c){c.classList.remove("active");});this.classList.add("active");$("#colorAccent").value=t.accent;$("#colorBg").value=t.bg;$("#colorText").value=t.text;$("#colorSurface").value=t.surface;applyTheme(t);updateDirtyState();});});
   ["#colorAccent","#colorBg","#colorText","#colorSurface"].forEach(function(s){$(s).addEventListener("input",function(){$$(".theme-chip").forEach(function(c){c.classList.remove("active");});applyTheme({accent:$("#colorAccent").value,bg:$("#colorBg").value,text:$("#colorText").value,surface:$("#colorSurface").value});});});
 
   function applyTheme(t){

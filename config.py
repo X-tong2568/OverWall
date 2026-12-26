@@ -33,6 +33,11 @@ DEFAULTS: dict = {
     # ---- 浏览器 ----
     "headless": False,          # 是否无头运行
     "browser_slow_mo": 300,     # 操作间隔(ms)，防反爬
+    # ---- 加速刷课 ----
+    "fast_study_course": True,      # 加速刷课·课程时钟跳跃
+    "fast_study_recommend": True,   # 加速刷课·推荐页倒计时压缩
+    "fast_timer_ms": 20,            # 推荐页倒计时加速间隔(ms)，越小越快（5-500）
+    "study_concurrency": 2,         # 同时刷课页面数，1=单页顺序，上限 5
     # ---- UI 主题 ----
     "theme": {
         "accent": "#2563eb",        # 主色调（蓝）
@@ -83,10 +88,18 @@ def load_config() -> dict:
                     saved["ai_base_url"] = saved.pop("deepseek_base_url")
                 if "deepseek_model" in saved:
                     saved["ai_model"] = saved.pop("deepseek_model")
+            # 旧版单一开关 fast_study 拆分为课程/推荐两个开关（旧配置自动迁移）
+            legacy_fast = saved.pop("fast_study", None)
+            merged = _deep_merge(DEFAULTS, saved)
+            if isinstance(legacy_fast, bool):
+                if "fast_study_course" not in saved:
+                    merged["fast_study_course"] = legacy_fast
+                if "fast_study_recommend" not in saved:
+                    merged["fast_study_recommend"] = legacy_fast
             # 清理残留旧键，防止下次保存时写回 config.json
             for _old_key in ("deepseek_api_key", "deepseek_base_url", "deepseek_model"):
                 saved.pop(_old_key, None)
-            return _deep_merge(DEFAULTS, saved)
+            return merged
         except (json.JSONDecodeError, IOError):
             pass
     return dict(DEFAULTS)

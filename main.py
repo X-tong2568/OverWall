@@ -33,6 +33,9 @@ _executor = None
 _worker_loop = None  # 持久事件循环（所有 Playwright 操作共用）
 _task_queue: list = []  # 任务队列
 _worker_busy: bool = False
+_current_task = None  # 当前在 worker 事件循环里执行的 asyncio Task（停止时用于取消）
+_task_token: int = 0  # 任务代号：只有当前任务收尾时才允许清理 busy 状态
+_stop_requested: bool = False  # 停止标记：任务刚提交就被停止时，wrapper 直接放弃执行
 
 _log_buffer: list[dict] = []
 MAX_LOG_BUFFER = 200
@@ -198,26 +201,41 @@ def api_status():
 
 def _submit_task(coro_factory, module_name: str):
     """向工作线程提交协程任务（单任务排队）"""
-    global _worker_loop, _worker_busy
+    global _worker_loop, _worker_busy, _current_task, _task_token, _stop_requested
     if _worker_busy:
         return jsonify({"code": 400, "msg": "上一个任务还在执行中"})
     if not _worker_loop or _worker_loop.is_closed():
         return jsonify({"code": 500, "msg": "工作线程未就绪"})
 
     _worker_busy = True
+    _stop_requested = False
     _status_snapshot["running"] = True
     _add_log("info", f"===== {module_name} =====")
+    _task_token += 1
+    token = _task_token
 
     import asyncio as _asyncio
     async def wrapper():
-        global _worker_busy
+        global _worker_busy, _current_task
         try:
-            await coro_factory()
-        except Exception as e:
-            _add_log("error", f"{module_name} 异常: {e}")
+            if _stop_requested or token != _task_token:
+                # 刚提交就被停止（或已被新任务取代）：直接放弃执行
+                return
+            me = _asyncio.current_task()
+            if token == _task_token:
+                _current_task = me
+            try:
+                await coro_factory()
+            except _asyncio.CancelledError:
+                _add_log("warn", f"{module_name} 已中止")
+            except Exception as e:
+                _add_log("error", f"{module_name} 异常: {e}")
         finally:
-            _status_snapshot["running"] = False
-            _worker_busy = False
+            # 只有仍是当前任务才清理状态（旧任务收尾不能清掉新任务的 busy）
+            if token == _task_token:
+                _current_task = None
+                _status_snapshot["running"] = False
+                _worker_busy = False
             _add_log("info", f"===== {module_name} 完毕 =====")
 
     _asyncio.run_coroutine_threadsafe(wrapper(), _worker_loop)
@@ -316,7 +334,7 @@ def api_pause():
 
 @app.route("/api/stop", methods=["POST"])
 def api_stop():
-    global engine, _executor, _logged_in
+    global engine, _executor, _logged_in, _worker_busy, _current_task, _task_token, _stop_requested
     if engine:
         engine.stop()
     if _executor:
@@ -325,22 +343,58 @@ def api_stop():
     _status_snapshot["paused"] = False
     _logged_in = False
     _status_snapshot["logged_in"] = False
+    _stop_requested = True
+    stopped_token = _task_token
+    ex_to_close = _executor
 
-    # 在 worker 线程关闭浏览器 + 清理 executor（避免 Flask 线程直接置 None 导致竞态）
+    # 在 worker 线程关闭浏览器 + 清理 executor（带超时，避免 browser.close 卡死）
     async def _cleanup():
         global _executor
-        if _executor:
+        if ex_to_close:
             try:
-                await _executor.stop_browser()
+                await asyncio.wait_for(ex_to_close.stop_browser(), timeout=10)
             except Exception:
                 pass
+        if _executor is ex_to_close:
             _executor = None
 
     if _worker_loop and not _worker_loop.is_closed():
+        # 1) 取消正在跑的 worker 任务：否则它卡在某个 await 里时 _worker_busy 永远不清
+        def _cancel_current():
+            t = _current_task
+            if t is not None and not t.done():
+                t.cancel()
+        try:
+            _worker_loop.call_soon_threadsafe(_cancel_current)
+        except Exception:
+            pass
+
+        # 2) 关闭浏览器 / 清理 executor
         import asyncio as _asyncio
         _asyncio.run_coroutine_threadsafe(_cleanup(), _worker_loop)
+
+        # 3) 兜底：10 秒后旧任务还没释放 busy，就强制释放（否则只能重启程序）
+        def _force_release():
+            global _worker_busy, _current_task, _task_token
+            if _task_token != stopped_token:
+                return  # 已经有新任务了，不能动
+            t = _current_task
+            if t is not None and not t.done():
+                _task_token += 1
+                _current_task = None
+                _worker_busy = False
+                _status_snapshot["running"] = False
+                _add_log("warn", "旧任务未及时结束，已强制释放任务锁")
+            elif _worker_busy:
+                _worker_busy = False
+                _status_snapshot["running"] = False
+        try:
+            _worker_loop.call_later(10, _force_release)
+        except Exception:
+            pass
     else:
         _executor = None
+        _worker_busy = False
 
     _add_log("info", "已停止")
     return jsonify({"code": 200, "msg": "已停止"})
@@ -481,7 +535,7 @@ if __name__ == "__main__":
     port = 15888
     print(f"""
 ╔══════════════════════════════════════╗
-║        OverWall 刷分系统 v1.8.0       ║
+║        OverWall 刷分系统 v1.9.0       ║
 ║  打开浏览器访问:                      ║
 ║  http://127.0.0.1:{port}              ║
 ╚══════════════════════════════════════╝

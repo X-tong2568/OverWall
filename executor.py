@@ -56,6 +56,29 @@ _STUDY_SCORE_TYPES = {
     "accident": "study4",
 }
 
+# 课程详情页时钟跳跃幅度（30 天，毫秒）：给 Date.now 加偏移让倒计时立刻归零
+_CLOCK_JUMP_MS = 30 * 24 * 3600 * 1000
+
+# 同时刷课页面数上限（每页一份浏览器页面，越多越占内存/CPU）
+_MAX_STUDY_CONCURRENCY = 5
+
+# 推荐详情页倒计时加速：该页倒计时是 setInterval 每秒自减，
+# 把只含 text-dura 的 1 秒定时器压缩到指定毫秒数，走页面自己的完成上报
+def _fast_countdown_init_script(interval_ms: int = 20) -> str:
+    """生成推荐详情页倒计时加速的 init script（interval_ms 越小越快）"""
+    return """
+(() => {
+    if (location.pathname.indexOf("detail-command.html") === -1) return;
+    const nativeSetInterval = window.setInterval.bind(window);
+    window.setInterval = function (fn, delay) {
+        if (delay === 1000 && typeof fn === "function" && String(fn).indexOf("text-dura") !== -1) {
+            return nativeSetInterval(fn, %d);
+        }
+        return nativeSetInterval(fn, delay);
+    };
+})();
+""" % int(interval_ms)
+
 
 def _to_int(value, default: int = 0) -> int:
     """安全转整数（平台 total 等字段偶尔是字符串）"""
@@ -220,11 +243,37 @@ class TaskExecutor:
         self.log = log_callback or (lambda lvl, msg: None)
         self.browser: Browser | None = None
         self.page: Page | None = None
+        self._control = {"running": False}  # 运行标志容器（多页面并发副本共享同一份）
         self._running = False
         self._login_done = False
         self._seen_courseids: set = set()  # 实例级 courseid 去重（跨轮次持久，避免刷重复视频）
         self._recommend_class_id: str | None = None  # 推荐页分类 ID（从页面请求里抓取）
         self._study_class_cache: dict = {}  # 学习中心分类列表缓存
+        self._study_page_cursor: dict = {}  # 每个分类的翻页游标，避免每次从第1页重扫
+        self._study_done_classes: set = set()  # 已确认没有未学内容的分类
+
+    async def _create_browser_context(self):
+        """创建浏览器上下文；开启推荐倒计时压缩时注入加速脚本"""
+        ctx = await self.browser.new_context(viewport={"width": 1366, "height": 768})
+        if self.cfg.get("fast_study_recommend", True):
+            interval_ms = _to_int(self.cfg.get("fast_timer_ms"), 20)
+            interval_ms = max(5, min(500, interval_ms))
+            await ctx.add_init_script(_fast_countdown_init_script(interval_ms))
+        return ctx
+
+    def _clone_for_page(self, page: Page) -> "TaskExecutor":
+        """创建共享浏览器/登录/去重/停止信号、但使用独立页面的执行器副本（多页并发用）"""
+        clone = TaskExecutor(self.cfg, log_callback=self.log)
+        clone.browser = self.browser
+        clone.page = page
+        clone._control = self._control
+        clone._login_done = True
+        clone._seen_courseids = self._seen_courseids
+        clone._recommend_class_id = self._recommend_class_id
+        clone._study_class_cache = self._study_class_cache
+        clone._study_page_cursor = self._study_page_cursor
+        clone._study_done_classes = self._study_done_classes
+        return clone
 
     # ---- 日志 ----
     async def _info(self, msg: str):
@@ -250,7 +299,7 @@ class TaskExecutor:
                         else:
                             self.page = await contexts[0].new_page()
                     else:
-                        ctx = await self.browser.new_context(viewport={"width": 1366, "height": 768})
+                        ctx = await self._create_browser_context()
                         self.page = await ctx.new_page()
                 await self._info("浏览器已复用")
                 return self.page
@@ -333,7 +382,7 @@ class TaskExecutor:
                     await self._error("Chromium 下载失败，请手动安装 Chrome 或 Edge")
                     return None
 
-            context = await self.browser.new_context(viewport={"width": 1366, "height": 768})
+            context = await self._create_browser_context()
             self.page = await context.new_page()
             return self.page
         except Exception as e:
@@ -712,6 +761,67 @@ class TaskExecutor:
             chosen = cats[0]
         return tab_key, str(chosen.get("id") or ""), (chosen.get("wf_classification_name") or class_name or "")
 
+    async def _ordered_course_classes(self, category: str) -> list[tuple[str, str]]:
+        """该学习任务要遍历的分类：预设分类（视频课程/专业课程）排最前，其后是同 tab 其它分类
+
+        解决「预设分类学完后，其它分类还有未学课程却刷不到」的问题。
+        返回 [(class_id, 分类名), ...]
+        """
+        tab_key, preferred_id, preferred_name = await self._resolve_study_category(category)
+        if not tab_key:
+            return []
+        cats = await self._get_study_categories(tab_key)
+        ordered: list[tuple[str, str]] = []
+        if preferred_id:
+            ordered.append((preferred_id, preferred_name or ""))
+        for c in cats:
+            cid = str(c.get("id") or "")
+            if not cid or cid == preferred_id:
+                continue
+            ordered.append((cid, c.get("wf_classification_name") or ""))
+        return ordered
+
+    async def _fetch_course_cards(self, tab_key: str, class_id: str,
+                                  page_num: int = 1,
+                                  page_size: int = 10) -> tuple[list[dict], int]:
+        """按分类 ID 从 getSourceCourse 取卡片列表（total=-1 表示接口失败）"""
+        if not class_id:
+            return [], 0
+        body = {
+            "returnAllData": True, "wfCourseClass": class_id, "wfSourse": "",
+            "wfCourseName": "", "pageNum": page_num, "pageSize": page_size,
+            "wfCourseStatus": "是",
+        }
+        resp = await self._fetch_json(
+            "/api/aqhb/study/studentFrontPag/getSourceCourse", "POST", body)
+        if not resp or not (str(resp.get("code")) == "2000" or resp.get("success")):
+            if await self._open_study_hub(tab_key):
+                resp = await self._fetch_json(
+                    "/api/aqhb/study/studentFrontPag/getSourceCourse", "POST", body)
+        if not resp:
+            return [], -1
+        if not (str(resp.get("code")) == "2000" or resp.get("success")):
+            return [], -1
+        data = resp.get("data") or {}
+        rows = data.get("rows") or []
+        total = _to_int(data.get("total"))
+        cards = []
+        for row in rows:
+            rid = row.get("id")
+            if not rid:
+                continue
+            cards.append({
+                "kind": "course",
+                "id": str(rid),
+                "title": (row.get("wfCourseName") or "").strip(),
+                "learned": str(row.get("isLearned")) in ("1", "True", "true"),
+                "ctype": tab_key,
+                "type": 0,
+                "hours": row.get("wfCourseHours") or "",
+                "class_name": row.get("wfCourseClass") or "",
+            })
+        return cards, total
+
     async def _fetch_study_cards(self, category: str, page_num: int = 1,
                                  page_size: int = 10) -> tuple[list[dict], int]:
         """通过页面内接口取卡片列表，返回 (cards, total)
@@ -738,7 +848,9 @@ class TaskExecutor:
                     resp = await self._fetch_json(
                         "/api/aqhb/study/studentFrontPag/getStudyInfo", "POST", body)
             if not resp:
-                return [], 0
+                return [], -1  # 接口失败，不能当成该分类已学完
+            if not (str(resp.get("code")) == "2000" or resp.get("success")):
+                return [], -1
             data = resp.get("data") or {}
             rows = data.get("rows") or []
             total = _to_int(data.get("total"))
@@ -761,62 +873,53 @@ class TaskExecutor:
         tab_key, class_id, _class_label = await self._resolve_study_category(category)
         if not class_id:
             return [], 0
-        body = {
-            "returnAllData": True, "wfCourseClass": class_id, "wfSourse": "",
-            "wfCourseName": "", "pageNum": page_num, "pageSize": page_size,
-            "wfCourseStatus": "是",
-        }
-        resp = await self._fetch_json(
-            "/api/aqhb/study/studentFrontPag/getSourceCourse", "POST", body)
-        if not resp or not (str(resp.get("code")) == "2000" or resp.get("success")):
-            if await self._open_study_hub(tab_key):
-                # 分类缓存可能已失效，重新解析一次
-                self._study_class_cache.pop(tab_key, None)
-                _, class_id, _class_label = await self._resolve_study_category(category)
-                body["wfCourseClass"] = class_id
-                resp = await self._fetch_json(
-                    "/api/aqhb/study/studentFrontPag/getSourceCourse", "POST", body)
-        if not resp:
-            return [], 0
-        data = resp.get("data") or {}
-        rows = data.get("rows") or []
-        total = _to_int(data.get("total"))
-        cards = []
-        for row in rows:
-            rid = row.get("id")
-            if not rid:
-                continue
-            cards.append({
-                "kind": "course",
-                "id": str(rid),
-                "title": (row.get("wfCourseName") or "").strip(),
-                "learned": str(row.get("isLearned")) in ("1", "True", "true"),
-                "ctype": tab_key,
-                "type": 0,
-                "hours": row.get("wfCourseHours") or "",
-                "class_name": row.get("wfCourseClass") or "",
-            })
-        return cards, total
+        return await self._fetch_course_cards(tab_key, class_id, page_num, page_size)
 
     async def _find_next_study_card(self, category: str,
-                                    max_pages: int = 20) -> dict | None:
-        """分页找第一张未学习且本次未处理过的卡片"""
+                                    max_pages: int = 500) -> dict | None:
+        """分页找第一张未学习且本次未处理过的卡片
+
+        非推荐 tab 依次遍历该 tab 全部分类（预设分类优先）；
+        每类记录翻页游标和已扫完标记，避免每次从第 1 页重扫。
+        """
+        info = _STUDY_CATEGORIES.get(category)
+        if not info:
+            return None
+        tab_key = info[0]
         page_size = 10
-        for page_num in range(1, max_pages + 1):
-            cards, total = await self._fetch_study_cards(category, page_num, page_size)
-            if not cards:
-                return None
-            for card in cards:
-                if card["learned"]:
-                    continue
-                if not card["id"] or card["id"] in self._seen_courseids:
-                    continue
-                return card
-            if len(cards) < page_size:
-                break
-            if total and page_num * page_size >= total:
-                break
-            await self._pace(0.8, 1.5)
+        if tab_key == "recommend":
+            classes = [("", "推荐")]
+        else:
+            classes = await self._ordered_course_classes(category)
+
+        for class_id, _class_label in classes:
+            cursor_key = (tab_key, class_id)
+            if cursor_key in self._study_done_classes:
+                continue
+            page_num = self._study_page_cursor.get(cursor_key, 1)
+            while page_num <= max_pages:
+                if not self._running:
+                    return None
+                if tab_key == "recommend":
+                    cards, total = await self._fetch_study_cards(category, page_num, page_size)
+                else:
+                    cards, total = await self._fetch_course_cards(tab_key, class_id, page_num, page_size)
+                if total < 0:
+                    await self._warn(f"  获取学习列表失败（{class_id[:10]}），稍后重试")
+                    return None
+                if not cards:
+                    break
+                for card in cards:
+                    if card["learned"] or not card["id"] or card["id"] in self._seen_courseids:
+                        continue
+                    self._study_page_cursor[cursor_key] = page_num
+                    return card
+                if len(cards) < page_size or (total and page_num * page_size >= total):
+                    break
+                page_num += 1
+                self._study_page_cursor[cursor_key] = page_num
+                await self._pace(0.8, 1.5)
+            self._study_done_classes.add(cursor_key)
         return None
 
     async def _open_study_card(self, card: dict) -> bool:
@@ -904,27 +1007,213 @@ class TaskExecutor:
         except Exception:
             pass
 
+    # ---- 课程详情页（courseDetail.html）加速 ----
+    async def _read_rest_time(self) -> str:
+        """读取课程详情页 .rest-time 文本（已完成 / 剩余 x分y秒）"""
+        if not self.page:
+            return ""
+        try:
+            return await self.page.evaluate(
+                """() => {
+                    const e = document.querySelector(".rest-time");
+                    return e ? (e.innerText || e.textContent || "").trim() : "";
+                }"""
+            ) or ""
+        except Exception:
+            return ""
+
+    async def _wait_rest_tick(self, prev: str, timeout: float = 6.0) -> bool:
+        """等待 .rest-time 文本变化一次（说明倒计时定时器已在走）"""
+        waited = 0.0
+        while waited < timeout:
+            if not self._running or not self.page:
+                return False
+            await asyncio.sleep(0.5)
+            waited += 0.5
+            cur = await self._read_rest_time()
+            if "已完成" in cur or (cur and cur != prev):
+                return True
+        return False
+
+    async def _try_play_iframe_video(self):
+        """兜底：播放课程详情页内嵌 iframe 播放器里的 video"""
+        if not self.page:
+            return
+        try:
+            await self.page.evaluate(
+                """() => {
+                    document.querySelectorAll("iframe").forEach(f => {
+                        try {
+                            f.contentDocument.querySelectorAll("video").forEach(v => {
+                                v.muted = true;
+                                v.play().catch(() => {});
+                            });
+                        } catch (e) {}
+                    });
+                }"""
+            )
+        except Exception:
+            pass
+
+    async def _complete_course_detail(self) -> bool:
+        """课程详情页：逐个附件用时钟跳跃完成倒计时，全部完成返回 True
+
+        平台 courseDetail.html 每秒用 Date.now() 重算已过秒数：
+        把 Date.now 加一个偏移量，下一秒剩余时间就变 0，
+        页面自己会调用 saveTrainingNew 上报完成。
+        """
+        if not self.page:
+            return False
+
+        # 等附件列表渲染
+        items: list = []
+        for _ in range(20):
+            if not self._running or not self.page:
+                return False
+            items = await self.page.evaluate(
+                """() => Array.from(document.querySelectorAll("#attachmentList li div[data-id]"))
+                    .map(d => ({id: d.dataset.id || "", name: (d.textContent || "").trim()}))"""
+            ) or []
+            if items:
+                break
+            await asyncio.sleep(0.5)
+        if not items:
+            await self._warn("  未找到课程附件列表")
+            return False
+        await self._info(f"  共 {len(items)} 个附件，逐个处理")
+
+        fast = bool(self.cfg.get("fast_study_course", True))
+        if not fast:
+            await self._info("  课程时钟跳跃已关闭，按正常计时学习")
+
+        # 安装 Date.now 偏移钩子（初始偏移 0，不影响正常计时）
+        if fast:
+            await self.page.evaluate(
+                """() => {
+                    if (window.__owClockPatched) return;
+                    const realNow = Date.now.bind(Date);
+                    window.__owClockOffset = 0;
+                    Date.now = function () { return realNow() + (window.__owClockOffset || 0); };
+                    window.__owClockPatched = true;
+                }"""
+            )
+
+        okAll = True
+        for idx, att in enumerate(items):
+            if not self._running or not self.page:
+                return False
+            # 点击附件 → 触发 searchCourseInfo3 重置该附件的倒计时
+            try:
+                async with self.page.expect_response(
+                    lambda r: "searchCourseInfo3" in r.url, timeout=12000
+                ):
+                    await self.page.evaluate(
+                        """(idx) => {
+                            const d = document.querySelectorAll("#attachmentList li div[data-id]")[idx];
+                            if (d) d.click();
+                        }""",
+                        idx,
+                    )
+            except Exception as e:
+                await self._warn(f"  附件 {idx+1} 切换超时: {e}")
+                okAll = False
+                continue
+
+            await asyncio.sleep(0.5)
+            rest = await self._read_rest_time()
+            if "已完成" in rest:
+                await self._info(f"  附件 {idx+1}/{len(items)} 已完成，跳过")
+                continue
+
+            if not fast:
+                # 关闭加速：自然计时等平台自己完成
+                await self._start_learning_if_needed()
+                await self._try_play_iframe_video()
+                await self._info(f"  附件 {idx+1}/{len(items)} 等待学习完成...")
+                if await self._wait_study_done():
+                    await self._info(f"  附件 {idx+1}/{len(items)} 完成")
+                else:
+                    await self._warn(f"  附件 {idx+1}/{len(items)} 未完成（超时或已停止）")
+                    okAll = False
+                    if not self._running or not self.page:
+                        return False
+                continue
+
+            # 等倒计时跳一次，确认定时器已启动（mp4 需要播放才会计时）
+            ticking = await self._wait_rest_tick(rest, timeout=6.0)
+            if not ticking:
+                await self._start_learning_if_needed()
+                await self._try_play_iframe_video()
+                ticking = await self._wait_rest_tick(rest, timeout=8.0)
+            if not ticking:
+                rest = await self._read_rest_time()
+                if "已完成" in rest:
+                    await self._info(f"  附件 {idx+1}/{len(items)} 已完成，跳过")
+                    continue
+                await self._warn(f"  附件 {idx+1} 倒计时未启动，跳过")
+                okAll = False
+                continue
+
+            # 时钟跳跃：下一秒剩余时间归零，页面自动 saveTrainingNew 上报完成
+            await self.page.evaluate(
+                "(ms) => { window.__owClockOffset = (window.__owClockOffset || 0) + ms; }",
+                _CLOCK_JUMP_MS,
+            )
+            done = False
+            for _ in range(50):  # 最多等 15 秒
+                await asyncio.sleep(0.3)
+                if not self._running or not self.page:
+                    return False
+                if "已完成" in await self._read_rest_time():
+                    done = True
+                    break
+            # 无论成败都把时钟偏移归零，避免影响下一个附件
+            try:
+                await self.page.evaluate("() => { window.__owClockOffset = 0; }")
+            except Exception:
+                pass
+            if done:
+                await self._info(f"  附件 {idx+1}/{len(items)} 完成")
+            else:
+                await self._warn(f"  附件 {idx+1}/{len(items)} 时钟跳跃后未完成")
+                okAll = False
+
+        return okAll
+
+    async def _study_opened_page(self) -> bool:
+        """已打开详情页后按页面类型完成学习，返回是否完成"""
+        if not self._running or not self.page:
+            return False
+
+        # 课程详情页（courseDetail.html）：逐个附件 + 时钟跳跃
+        if "courseDetail.html" in (self.page.url or ""):
+            done = await self._complete_course_detail()
+            if done:
+                await self._info("  ✓ 学习完成")
+            return done
+
+        # 推荐详情页（detail-command.html）：倒计时已由加速定时器驱动
+        if await self._is_study_completed():
+            await self._info("  ✓ 学习完成")
+            return True
+        await self._start_learning_if_needed()
+        await self._info("  等待学习完成...")
+        done = await self._wait_study_done()
+        if done:
+            await self._info("  ✓ 学习完成")
+        return done
+
     async def _learn_next_card(self, category: str, label: str) -> bool:
-        """找一张未学卡片并完整学完，返回是否新增完成"""
+        """找一张未学卡片并完整学完，返回是否新增完成（单页顺序路径）"""
         for _attempt in range(3):
             card = await self._find_next_study_card(category)
             if not card:
                 return False
-            cid = card["id"]
-            self._seen_courseids.add(cid)
-            await self._info(f"  打开[{label}]: {card['title'][:50]} (id={cid[:12]})")
+            self._seen_courseids.add(card["id"])
+            await self._info(f"  打开[{label}]: {card['title'][:50]} (id={card['id'][:12]})")
             if not await self._open_study_card(card):
                 continue
-            if not self._running or not self.page:
-                return False
-            if await self._is_study_completed():
-                await self._info("  平台已标记完成，跳过")
-                continue
-            await self._start_learning_if_needed()
-            await self._info("  等待学习完成...")
-            done = await self._wait_study_done()
-            if done:
-                await self._info("  ✓ 学习完成")
+            if await self._study_opened_page():
                 return True
             if not self._running or not self.page:
                 return False
@@ -932,16 +1221,8 @@ class TaskExecutor:
             return False
         return False
 
-    async def _learn_cards(self, category: str, count: int) -> int:
-        """按分类学习 count 个内容，返回完成数量"""
-        info = _STUDY_CATEGORIES.get(category)
-        label = (info[1] if info and info[1] else
-                 {"recommend": "推荐", "group": "集团课程", "unit": "单位课程",
-                  "accident": "事故案例"}.get(category, category))
-        # 先让浏览器停在对应学习中心页面，避免用户看到窗口“没动静”
-        if not await self._ensure_study_tab(category):
-            await self._warn(f"{label}: 无法打开学习中心页面")
-            return 0
+    async def _learn_cards_sequential(self, category: str, count: int, label: str) -> int:
+        """单页面顺序学习 count 个内容，返回完成数量"""
         points = 0
         empty_rounds = 0
         for i in range(count):
@@ -964,6 +1245,88 @@ class TaskExecutor:
                     break
                 await self._pace(3.0, 5.0)
             await self._pace(2.0, 3.5)
+        return points
+
+    async def _learn_cards(self, category: str, count: int) -> int:
+        """按分类学习 count 个内容，返回完成数量（按设置可多页面并发）"""
+        info = _STUDY_CATEGORIES.get(category)
+        label = (info[1] if info and info[1] else
+                 {"recommend": "推荐", "group": "集团课程", "unit": "单位课程",
+                  "accident": "事故案例"}.get(category, category))
+        # 先让浏览器停在对应学习中心页面，避免用户看到窗口“没动静”
+        if not await self._ensure_study_tab(category):
+            await self._warn(f"{label}: 无法打开学习中心页面")
+            return 0
+
+        concurrency = _to_int(self.cfg.get("study_concurrency"), 1)
+        worker_count = max(1, min(_MAX_STUDY_CONCURRENCY, concurrency, count))
+        if worker_count <= 1 or not self.page:
+            return await self._learn_cards_sequential(category, count, label)
+
+        # 多页面并发：每个 worker 一个独立 page + 执行器副本，共享去重/游标/停止信号
+        workers = [self]
+        spawned = []
+        try:
+            ctx = self.page.context
+            for _ in range(worker_count - 1):
+                new_page = await ctx.new_page()
+                spawned.append(new_page)
+                workers.append(self._clone_for_page(new_page))
+            await asyncio.gather(
+                *[w._ensure_study_tab(category) for w in workers[1:]],
+                return_exceptions=True,
+            )
+        except Exception as e:
+            await self._warn(f"{label}: 创建并发页面失败: {e}")
+
+        if len(workers) <= 1:
+            return await self._learn_cards_sequential(category, count, label)
+        await self._info(f"{label}: {len(workers)} 个页面并发学习 {count} 个")
+
+        lock = asyncio.Lock()
+        quota = {"left": count}
+        result = {"points": 0}
+
+        async def _worker(w: "TaskExecutor"):
+            while w._running:
+                async with lock:
+                    if quota["left"] <= 0:
+                        return
+                    card = await w._find_next_study_card(category)
+                    if not card:
+                        return
+                    w._seen_courseids.add(card["id"])
+                    quota["left"] -= 1
+                    seq = count - quota["left"]
+                await w._info(f"{label} [{seq}/{count}]")
+                await w._info(f"  打开[{label}]: {card['title'][:50]} (id={card['id'][:12]})")
+                if not await w._open_study_card(card):
+                    # 打开失败：退还名额，当前 worker 继续找下一张
+                    async with lock:
+                        quota["left"] += 1
+                    if not w._running or not w.page:
+                        return
+                    await w._ensure_study_tab(category)
+                    continue
+                if await w._study_opened_page():
+                    async with lock:
+                        result["points"] += 1
+                if not w._running or not w.page:
+                    return
+                await w._ensure_study_tab(category)
+                await w._pace(2.0, 3.5)
+
+        try:
+            await asyncio.gather(*[_worker(w) for w in workers])
+        finally:
+            for p in spawned:
+                try:
+                    await p.close()
+                except Exception:
+                    pass
+        points = result["points"]
+        if points == 0:
+            await self._warn(f"{label}: 没有可学习的未完成内容")
         return points
 
     # ---- 刷图文 ----
@@ -1104,6 +1467,7 @@ class TaskExecutor:
                     last_retry = time.time()
                     await self._info("  倒计时未变化，重试播放...")
                     await self._start_learning_if_needed()
+                    await self._try_play_iframe_video()
 
                 # 每15秒报告进度
                 if (sec + 1) % 15 == 0:
@@ -1696,6 +2060,15 @@ class TaskExecutor:
         except Exception:
             pass
         return 0
+
+    # _running 走共享容器：多页面并发副本（_clone_for_page）共享同一个停止信号
+    @property
+    def _running(self) -> bool:
+        return bool(self._control.get("running", False))
+
+    @_running.setter
+    def _running(self, value: bool):
+        self._control["running"] = bool(value)
 
     @property
     def running(self) -> bool:
